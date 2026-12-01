@@ -84,7 +84,7 @@ async function checkAdmin(request: Request): Promise<{ email?: string; status?: 
     return {
       status: 403,
       notAdmin: true,
-      error: `${user.email} is not a Payroll admin. Ask a Payroll admin to add you in Settings > Admins.`,
+      error: `${user.email} is not a Payroll admin. Ask a Payroll admin to add you in Settings > Payroll Admins.`,
     };
   }
   return { email: user.email };
