@@ -13,6 +13,7 @@
 // POST { key, patch }       -> merge into the stored object; a null entry deletes that entry.
 //                              Lets two admins edit different people without overwriting each other.
 // POST { action: "add_admin" | "remove_admin", email }
+// Keys: salaries per role, setter_per_show, approved, custom_items, paydate, slack_*, people_added, people_hidden.
 //
 // Only signed-in @strongstandard.com accounts listed in payroll_admins.
 
@@ -39,6 +40,9 @@ const KEYS: Record<string, Kind> = {
   slack_map: "strings",
   slack_templates: "strings",
   slack_sent: "timestamps",
+  setter_per_show: "salaries",  // { Name: $ per showed call }
+  people_added: "flags",        // { "setter:Name": true } people added by hand in Settings
+  people_hidden: "flags",       // { "closer:Name": true } people hidden from the Payroll
 };
 
 function corsHeaders(request: Request): Record<string, string> {
