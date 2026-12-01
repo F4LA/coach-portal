@@ -119,7 +119,7 @@ async function sectionsList(sql: Sql) {
 }
 async function chargesOf(sql: Sql, period: string) {
   const rows = await sql`select id::text as id, section, concept, amount, note, source, recurring, updated_at, updated_by
-                         from pnl_charges where period = ${period} order by section, id`;
+                         from pnl_charges where period = ${period} order by section, pnl_charges.id`;
   return rows.map((r) => ({
     id: r.id as string, section: r.section as string, concept: r.concept as string, amount: num(r.amount),
     note: (r.note as string | null) || "", source: r.source as string, recurring: !!r.recurring,
