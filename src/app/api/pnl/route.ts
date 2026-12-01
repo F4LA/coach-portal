@@ -186,12 +186,13 @@ export async function GET(request: Request) {
   }
 }
 
-function validCharge(c: unknown, sectionNames: Set<string>): { ok: true; v: { section: string; concept: string; amount: number; note: string; recurring: boolean } } | { ok: false; error: string } {
+function validCharge(c: unknown, sectionNames: Set<string>, autoNames: Set<string> = new Set()): { ok: true; v: { section: string; concept: string; amount: number; note: string; recurring: boolean } } | { ok: false; error: string } {
   if (!c || typeof c !== "object") return { ok: false, error: "Invalid charge." };
   const o = c as Record<string, unknown>;
   const section = str(o.section, 60), concept = str(o.concept, 200), note = str(o.note, 500);
   const amount = Number(typeof o.amount === "string" ? o.amount.replace(/[$,\s]/g, "") : o.amount);
   if (!sectionNames.has(section)) return { ok: false, error: `Unknown section "${section}".` };
+  if (autoNames.has(section)) return { ok: false, error: `"${section}" fills itself from approved Payroll slips. Put extra payments in the person's slip (Custom Items) instead.` };
   if (!concept) return { ok: false, error: "Every charge needs a concept." };
   if (!Number.isFinite(amount) || Math.abs(amount) >= 10_000_000) return { ok: false, error: `Invalid amount for "${concept}".` };
   return { ok: true, v: { section, concept, amount: round(amount), note, recurring: o.recurring === true } };
@@ -277,9 +278,10 @@ export async function POST(request: Request) {
       const list = Array.isArray(b.charges) ? b.charges : [];
       if (!list.length) return fail(400, "No charges to add.");
       if (list.length > 500) return fail(400, "Add at most 500 charges at a time.");
-      const names = new Set((await sectionsList(sql)).map((s) => s.name));
+      const secs = await sectionsList(sql);
+      const names = new Set(secs.map((s) => s.name)), autoNames = new Set(secs.filter((s) => s.auto).map((s) => s.name));
       const clean = [];
-      for (const c of list) { const r = validCharge(c, names); if (!r.ok) return fail(400, r.error); clean.push(r.v); }
+      for (const c of list) { const r = validCharge(c, names, autoNames); if (!r.ok) return fail(400, r.error); clean.push(r.v); }
       const source = ["manual", "statement", "copy"].includes(b.source) ? b.source : "manual";
       await ensureMonth(sql, period, email);
       await sql.transaction(clean.map((c) => sql`
@@ -300,7 +302,8 @@ export async function POST(request: Request) {
         await log(sql, period, "delete_charge", { concept: cur.concept, section: cur.section, amount: num(cur.amount) }, email);
         return NextResponse.json({ ok: true }, { headers });
       }
-      const names = new Set((await sectionsList(sql)).map((s) => s.name));
+      const secs = await sectionsList(sql);
+      const names = new Set(secs.map((s) => s.name)), autoNames = new Set(secs.filter((s) => s.auto).map((s) => s.name));
       const merged = {
         section: "section" in b ? b.section : cur.section,
         concept: "concept" in b ? b.concept : cur.concept,
@@ -308,7 +311,7 @@ export async function POST(request: Request) {
         note: "note" in b ? b.note : cur.note,
         recurring: "recurring" in b ? b.recurring === true : cur.recurring,
       };
-      const r = validCharge(merged, names);
+      const r = validCharge(merged, names, autoNames);
       if (!r.ok) return fail(400, r.error);
       const v = r.v;
       await sql`update pnl_charges set section = ${v.section}, concept = ${v.concept}, amount = ${v.amount}, note = ${v.note || null},
@@ -327,6 +330,7 @@ export async function POST(request: Request) {
         select ${period}, p.section, p.concept, p.amount, p.note, 'copy', true, ${email}, ${email}
         from pnl_charges p
         where p.period = ${prev.period} and p.recurring
+          and p.section not in (select name from pnl_sections where auto is not null)
           and not exists (select 1 from pnl_charges c where c.period = ${period} and c.section = p.section and lower(c.concept) = lower(p.concept))
         returning id`;
       await log(sql, period, "copy_last_month", { from: prev.period, count: rows.length }, email);
