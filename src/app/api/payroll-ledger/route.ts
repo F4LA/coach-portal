@@ -2,11 +2,14 @@
 // When a slip is approved, the page sends its numbers here and we upsert one row
 // per (Period, Person) in the "Ledger" tab of the "Strong Standard Payroll" sheet.
 // When a slip is un-approved, the row is cleared.
+// The same row is also saved in Neon (payroll_ledger), the source of truth for the P&L tool.
+// Sheet first, then Neon; if Neon fails the request fails, and approving again fixes both (upserts).
 // Only @strongstandard.com accounts. Writes only to PAYROLL_SHEET (allow-listed).
 
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getValuesRW, updateValues, appendValues } from "@/lib/googleSheets";
+import { db } from "@/lib/payrollDb";
 
 export const maxDuration = 30;
 
@@ -97,8 +100,10 @@ export async function POST(request: Request) {
     const idx = rows.findIndex((r) => (r[13] || "") === key);
     const rowNum = idx >= 0 ? idx + 2 : null;
 
+    const plainPerson = str(b.person, 80);
     if (b.action === "unapprove") {
       if (rowNum) await updateValues(PAYROLL_SHEET, `${LEDGER}!A${rowNum}:N${rowNum}`, [Array(14).fill("")]);
+      await db()`delete from payroll_ledger where period = ${period} and role = ${role} and person = ${plainPerson}`;
       return NextResponse.json({ ok: true, cleared: !!rowNum }, { headers });
     }
 
@@ -121,6 +126,17 @@ export async function POST(request: Request) {
     ];
     if (rowNum) await updateValues(PAYROLL_SHEET, `${LEDGER}!A${rowNum}:N${rowNum}`, [row(rowNum)]);
     else await appendValues(PAYROLL_SHEET, `${LEDGER}!A1:N1`, [row(null)]);
+    try {
+      await db()`
+        insert into payroll_ledger (period, role, person, pay_date, base, commission, retention, extras, extras_detail, total, approved_at, approved_by)
+        values (${period}, ${role}, ${plainPerson}, ${str(b.payDate, 10)}, ${base}, ${commission}, ${retention}, ${extras}, ${str(b.extrasDetail, 1000)}, ${total}, now(), ${user.email})
+        on conflict (period, role, person) do update set
+          pay_date = excluded.pay_date, base = excluded.base, commission = excluded.commission, retention = excluded.retention,
+          extras = excluded.extras, extras_detail = excluded.extras_detail, total = excluded.total,
+          approved_at = now(), approved_by = excluded.approved_by`;
+    } catch (err) {
+      return fail(502, "Saved to the Payroll sheet but not to the database: " + (err instanceof Error ? err.message : "unknown error") + ". Approve again to retry.");
+    }
     return NextResponse.json({ ok: true, updated: !!rowNum }, { headers });
   } catch (err) {
     return fail(502, err instanceof Error ? err.message : "Couldn't write to the ledger.");

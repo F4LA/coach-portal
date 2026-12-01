@@ -43,6 +43,7 @@ const KEYS: Record<string, Kind> = {
   setter_per_show: "salaries",  // { Name: $ per showed call }
   people_added: "flags",        // { "setter:Name": true } people added by hand in Settings
   people_hidden: "flags",       // { "closer:Name": true } people hidden from the Payroll
+  team_roster: "flags",         // { "coach:Brent": true } everyone currently shown in the Payroll (P&L checklist)
 };
 
 function corsHeaders(request: Request): Record<string, string> {

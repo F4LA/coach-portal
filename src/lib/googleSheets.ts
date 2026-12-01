@@ -144,3 +144,25 @@ export async function appendValues(spreadsheetId: string, range: string, values:
     { range, majorDimension: "ROWS", values }
   );
 }
+
+// Tab titles and ids (write credentials, fresh).
+export async function getSheetTabs(spreadsheetId: string): Promise<{ sheetId: number; title: string }[]> {
+  const token = await accessToken(READWRITE);
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties(sheetId,title)`,
+    { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" }
+  );
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body?.error?.message || `Sheets HTTP ${res.status}`);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (body.sheets || []).map((s: any) => ({ sheetId: s.properties.sheetId, title: s.properties.title }));
+}
+
+// Structural changes (add a tab, formats). Only used by routes that allow-list their target sheet.
+export async function batchUpdateSheet(spreadsheetId: string, requests: unknown[]) {
+  return sheetsWrite(`${encodeURIComponent(spreadsheetId)}:batchUpdate`, "POST", { requests });
+}
+
+export async function clearValues(spreadsheetId: string, range: string) {
+  return sheetsWrite(`${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}:clear`, "POST", {});
+}
