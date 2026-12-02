@@ -439,7 +439,7 @@ function buildLayout(all: Awaited<ReturnType<typeof loadAll>>, title: string, em
   const A = 0, B = 1, C = 2, E = 4, F = 5;
   const when = new Date().toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "America/New_York" });
   set(0, B, `${month.status === "closed" ? "Closed, final" : "Open, not final"} · Synced ${when} ET by ${email} · ${TOOL_TAG}`);
-  set(1, B, title);
+  set(1, B, "'" + title); // leading quote keeps it as text (not a date)
   set(2, B, "Expenses");
   set(2, E, "Income");
 
@@ -451,6 +451,7 @@ function buildLayout(all: Awaited<ReturnType<typeof loadAll>>, title: string, em
   for (const s of ordered) {
     const style = SECTION_STYLES[s.name] || { label: s.name, total: `Total ${s.name}`, aColor: "#666666", aWhite: true, color: "#f4cccc" };
     const start = r;
+    if (style.label) set(r, A, style.label);
     let header: number | null = null;
     if (style.header) { set(r, B, style.header); header = r; r++; }
     const auto = s.auto ? payroll[s.auto as keyof Payroll] || [] : [];
@@ -508,22 +509,22 @@ function buildLayout(all: Awaited<ReturnType<typeof loadAll>>, title: string, em
     // Money formats; Net Earnings cell in yellow.
     const money = { numberFormat: { type: "CURRENCY", pattern: "$#,##0.00" } };
     out.push(fmt(rng(3, grandRow, C, C), money, "numberFormat"), fmt(rng(5, incomeEnd, F, F), money, "numberFormat"));
-    out.push(fmt(rng(5, 5, F, F), { backgroundColor: rgb("#ffff00") }, "backgroundColor"));
+    out.push(fmt(rng(5, 5, F, F), { backgroundColorStyle: { rgbColor: rgb("#ffff00") } }, "backgroundColorStyle"));
     // Sections: colored label in column A, header row, payroll cells in light green, colored total row.
     for (const b of blocks) {
       if (b.style.label) {
         out.push(merge(rng(b.start, b.totalRow, A, A)));
         out.push(fmt(rng(b.start, b.totalRow, A, A), {
-          backgroundColor: rgb(b.style.aColor || b.style.color), verticalAlignment: "MIDDLE", horizontalAlignment: "CENTER", wrapStrategy: "WRAP",
+          backgroundColorStyle: { rgbColor: rgb(b.style.aColor || b.style.color) }, verticalAlignment: "MIDDLE", horizontalAlignment: "CENTER", wrapStrategy: "WRAP",
           textFormat: { bold: true, foregroundColor: rgb(b.style.aWhite ? "#ffffff" : "#000000") },
-        }, "backgroundColor,verticalAlignment,horizontalAlignment,wrapStrategy,textFormat"));
+        }, "backgroundColorStyle,verticalAlignment,horizontalAlignment,wrapStrategy,textFormat"));
       }
       if (b.header !== null) {
         out.push(merge(rng(b.header, b.header, B, C)));
-        out.push(fmt(rng(b.header, b.header, B, C), { backgroundColor: rgb(b.style.color), textFormat: { bold: true } }, "backgroundColor,textFormat"));
+        out.push(fmt(rng(b.header, b.header, B, C), { backgroundColorStyle: { rgbColor: rgb(b.style.color) }, textFormat: { bold: true } }, "backgroundColorStyle,textFormat"));
       }
-      for (const pr of b.payrollRows) out.push(fmt(rng(pr, pr, C, C), { backgroundColor: rgb("#e0f4ea") }, "backgroundColor"));
-      out.push(fmt(rng(b.totalRow, b.totalRow, B, C), { backgroundColor: rgb(b.style.color), textFormat: { bold: true } }, "backgroundColor,textFormat"));
+      for (const pr of b.payrollRows) out.push(fmt(rng(pr, pr, C, C), { backgroundColorStyle: { rgbColor: rgb("#e0f4ea") } }, "backgroundColorStyle"));
+      out.push(fmt(rng(b.totalRow, b.totalRow, B, C), { backgroundColorStyle: { rgbColor: rgb(b.style.color) }, textFormat: { bold: true } }, "backgroundColorStyle,textFormat"));
     }
     out.push(fmt(rng(grandRow, grandRow, B, C), { textFormat: { bold: true } }, "textFormat"));
     return out;
