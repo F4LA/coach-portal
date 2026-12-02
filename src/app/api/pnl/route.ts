@@ -10,6 +10,7 @@
 //
 // GET  ?period=YYYY-MM          -> everything the page needs for that month (+ list of months)
 // POST { action, period, ... }  -> set_month, add_charges, update_charge, delete_charge,
+//                                  move_charge (up/down inside its section),
 //                                  add_section, delete_section, copy_last_month,
 //                                  close_month, reopen_month, sync_sheet
 // Only payroll admins (payroll_admins table).
@@ -119,7 +120,7 @@ async function sectionsList(sql: Sql) {
 }
 async function chargesOf(sql: Sql, period: string) {
   const rows = await sql`select id::text as id, section, concept, amount, note, source, recurring, updated_at, updated_by
-                         from pnl_charges where period = ${period} order by section, pnl_charges.id`;
+                         from pnl_charges where period = ${period} order by section, coalesce(sort, pnl_charges.id * 10), pnl_charges.id`;
   return rows.map((r) => ({
     id: r.id as string, section: r.section as string, concept: r.concept as string, amount: num(r.amount),
     note: (r.note as string | null) || "", source: r.source as string, recurring: !!r.recurring,
@@ -320,14 +321,30 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true }, { headers });
     }
 
+    if (action === "move_charge") {
+      const closedErr = needOpen(); if (closedErr) return closedErr;
+      const id = String(b.id || "");
+      if (!/^\d+$/.test(id)) return fail(400, "Invalid charge id.");
+      const [cur] = await sql`select section from pnl_charges where id = ${id} and period = ${period}`;
+      if (!cur) return fail(404, "Charge not found in this month.");
+      const rows = await sql`select id::text as id from pnl_charges where period = ${period} and section = ${cur.section}
+                             order by coalesce(sort, id * 10), id`;
+      const ids = rows.map((r) => r.id as string);
+      const i = ids.indexOf(id), j = b.dir === "up" ? i - 1 : i + 1;
+      if (j < 0 || j >= ids.length) return NextResponse.json({ ok: true, moved: false }, { headers });
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+      await sql.transaction(ids.map((cid, k) => sql`update pnl_charges set sort = ${(k + 1) * 10} where id = ${cid}`));
+      return NextResponse.json({ ok: true, moved: true }, { headers });
+    }
+
     if (action === "copy_last_month") {
       const closedErr = needOpen(); if (closedErr) return closedErr;
       const [prev] = await sql`select period from pnl_charges where period < ${period} and recurring group by period order by period desc limit 1`;
       if (!prev) return fail(404, "No earlier month has charges marked as monthly.");
       await ensureMonth(sql, period, email);
       const rows = await sql`
-        insert into pnl_charges (period, section, concept, amount, note, source, recurring, created_by, updated_by)
-        select ${period}, p.section, p.concept, p.amount, p.note, 'copy', true, ${email}, ${email}
+        insert into pnl_charges (period, section, concept, amount, note, source, recurring, sort, created_by, updated_by)
+        select ${period}, p.section, p.concept, p.amount, p.note, 'copy', true, coalesce(p.sort, p.id * 10), ${email}, ${email}
         from pnl_charges p
         where p.period = ${prev.period} and p.recurring
           and p.section not in (select name from pnl_sections where auto is not null)
