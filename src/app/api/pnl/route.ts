@@ -377,29 +377,30 @@ export async function POST(request: Request) {
     if (action === "sync_sheet") {
       const all = await loadAll(sql, period);
       const title = monthLabel(period);
+      const q = `'${title.replace(/'/g, "''")}'`;
       const tabs = await getSheetTabs(PAYROLL_SHEET);
       let tab = tabs.find((t) => t.title === title);
       if (tab) {
-        const a1 = ((await getValuesRW(PAYROLL_SHEET, `'${title.replace(/'/g, "''")}'!A1`))[0] || [])[0] || "";
-        if (a1 !== SHEET_MARKER) return fail(409, `The Payroll sheet already has a tab called "${title}" that the P&L tool didn't make. Rename it and sync again.`);
+        // Only overwrite a tab this tool made (old marker in A1, or the tag in the status line).
+        const top = (await getValuesRW(PAYROLL_SHEET, `${q}!A1:B1`))[0] || [];
+        if (top[0] !== SHEET_MARKER && !String(top[1] || "").includes(TOOL_TAG))
+          return fail(409, `The Payroll sheet already has a tab called "${title}" that the P&L tool didn't make. Rename it and sync again.`);
       } else {
-        const res = await batchUpdateSheet(PAYROLL_SHEET, [{ addSheet: { properties: { title, gridProperties: { rowCount: 400, columnCount: 6 } } } }]);
+        const res = await batchUpdateSheet(PAYROLL_SHEET, [{ addSheet: { properties: { title, gridProperties: { rowCount: GRID_ROWS, columnCount: 8 } } } }]);
         tab = { sheetId: res.replies[0].addSheet.properties.sheetId, title };
       }
-      const { values, boldRows } = sheetRows(all, title, email);
-      const range = `'${title.replace(/'/g, "''")}'`;
-      await clearValues(PAYROLL_SHEET, `${range}!A1:F400`);
-      await updateValues(PAYROLL_SHEET, `${range}!A1`, values);
       const sheetId = tab.sheetId;
+      const layout = buildLayout(all, title, email);
+      const whole = { sheetId, startRowIndex: 0, endRowIndex: GRID_ROWS, startColumnIndex: 0, endColumnIndex: 8 };
       await batchUpdateSheet(PAYROLL_SHEET, [
-        { repeatCell: { range: { sheetId, startColumnIndex: 0, endColumnIndex: 6 }, cell: { userEnteredFormat: { textFormat: { bold: false } } }, fields: "userEnteredFormat.textFormat.bold" } },
-        { repeatCell: { range: { sheetId, startRowIndex: 3, startColumnIndex: 2, endColumnIndex: 3 }, cell: { userEnteredFormat: { numberFormat: { type: "CURRENCY", pattern: "$#,##0.00" } } }, fields: "userEnteredFormat.numberFormat" } },
-        ...boldRows.map((r) => ({ repeatCell: { range: { sheetId, startRowIndex: r, endRowIndex: r + 1, startColumnIndex: 0, endColumnIndex: 6 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: "userEnteredFormat.textFormat.bold" } })),
-        { updateDimensionProperties: { range: { sheetId, dimension: "COLUMNS", startIndex: 0, endIndex: 1 }, properties: { pixelSize: 260 }, fields: "pixelSize" } },
-        { updateDimensionProperties: { range: { sheetId, dimension: "COLUMNS", startIndex: 1, endIndex: 2 }, properties: { pixelSize: 280 }, fields: "pixelSize" } },
-        { updateDimensionProperties: { range: { sheetId, dimension: "COLUMNS", startIndex: 3, endIndex: 4 }, properties: { pixelSize: 320 }, fields: "pixelSize" } },
+        { unmergeCells: { range: whole } },
+        { repeatCell: { range: whole, cell: { userEnteredFormat: {} }, fields: "userEnteredFormat" } },
+        { updateBorders: { range: whole, top: { style: "NONE" }, bottom: { style: "NONE" }, left: { style: "NONE" }, right: { style: "NONE" }, innerHorizontal: { style: "NONE" }, innerVertical: { style: "NONE" } } },
       ]);
-      await log(sql, period, "sync_sheet", { tab: title, rows: values.length }, email);
+      await clearValues(PAYROLL_SHEET, `${q}!A1:H${GRID_ROWS}`);
+      await updateValues(PAYROLL_SHEET, `${q}!A1`, layout.values);
+      await batchUpdateSheet(PAYROLL_SHEET, layout.requests(sheetId));
+      await log(sql, period, "sync_sheet", { tab: title, rows: layout.values.length }, email);
       return NextResponse.json({ ok: true, tab: title, url: `https://docs.google.com/spreadsheets/d/${PAYROLL_SHEET}/edit#gid=${sheetId}` }, { headers });
     }
 
@@ -409,33 +410,123 @@ export async function POST(request: Request) {
   }
 }
 
-function sheetRows(all: Awaited<ReturnType<typeof loadAll>>, title: string, email: string) {
-  const { month, sections, charges, payroll, totals } = all;
-  const values: (string | number)[][] = [];
-  const boldRows: number[] = [];
-  const push = (row: (string | number)[], bold = false) => { if (bold) boldRows.push(values.length); values.push(row); };
-  const stamp = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
-  push([SHEET_MARKER]);
-  push([title, month.status === "closed" ? "Closed (final)" : "Open (not final yet)"], true);
-  push([`Synced ${stamp} by ${email}`]);
-  push([]);
-  push(["Income"], true);
-  push(["Net Earnings (pre expenses)", "", month.net_earnings ?? ""]);
-  push(["Total Expenses", "", totals.expenses]);
-  push(["Net earnings (total for month)", "", totals.netForMonth ?? ""], true);
-  for (const s of totals.shares) push([`${s.name} Earnings (${s.pct}%)`, "", s.amount ?? ""]);
-  push([]);
-  push(["Expenses", "Concept", "Amount", "Note"], true);
-  for (const s of sections) {
+// ── Google Sheet tab: same layout and colors as the "Monthly PnL (1 Month)" tab ──
+const GRID_ROWS = 300;
+const TOOL_TAG = "Made by the P&L tool, edits here are overwritten on the next sync";
+type SecStyle = { label?: string; header?: string; total: string; aColor?: string; aWhite?: boolean; color: string };
+const SECTION_STYLES: Record<string, SecStyle> = {
+  "Software": { header: "Software", total: "Total Software", color: "#ead1dc" },
+  "Services/Employees": { label: "Services/ employees", header: "Services/ employees", total: "Total Services/employees", aColor: "#cfe2f3", color: "#cfe2f3" },
+  "Contractors": { label: "Contractors", total: "Total Contractors", aColor: "#434343", aWhite: true, color: "#f4cccc" },
+  "Sales Personnel": { label: "Sales Per (Automatic)", header: "Sales Personnel", total: "Total Sales personnel", aColor: "#b7e1cd", color: "#d9ead3" },
+  "Coaches Payroll": { label: "Coach Pay (Automatic)", header: "Coaches Payroll", total: "Total coach payroll", aColor: "#fff2cc", color: "#fff2cc" },
+  "Merch New Clients": { label: "Merch new Clients", total: "Total New client merch", aColor: "#38761d", aWhite: true, color: "#f4cccc" },
+  "Client Giveaway": { label: "Client Giveaway", total: "Total Client Giveaway", aColor: "#674ea7", aWhite: true, color: "#f4cccc" },
+  "Additional Expenses": { label: "Additional Expenses", total: "Total Additional Expenses", aColor: "#1d364b", aWhite: true, color: "#f4cccc" },
+  "Travel": { label: "Travel", total: "Total Travel", aColor: "#134f5c", aWhite: true, color: "#f4cccc" },
+  "Ad Spend": { label: "Ad Spend", total: "Total Ad Expenses", aColor: "#e69138", aWhite: true, color: "#f4cccc" },
+};
+const rgb = (hex: string) => ({ red: parseInt(hex.slice(1, 3), 16) / 255, green: parseInt(hex.slice(3, 5), 16) / 255, blue: parseInt(hex.slice(5, 7), 16) / 255 });
+
+function buildLayout(all: Awaited<ReturnType<typeof loadAll>>, title: string, email: string) {
+  const { month, sections, charges, payroll } = all;
+  const grid: (string | number)[][] = [];
+  const set = (r: number, c: number, v: string | number) => {
+    while (grid.length <= r) grid.push([]);
+    while (grid[r].length < c) grid[r].push("");
+    grid[r][c] = v;
+  };
+  const A = 0, B = 1, C = 2, E = 4, F = 5;
+  const when = new Date().toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "America/New_York" });
+  set(0, B, `${month.status === "closed" ? "Closed, final" : "Open, not final"} · Synced ${when} ET by ${email} · ${TOOL_TAG}`);
+  set(1, B, title);
+  set(2, B, "Expenses");
+  set(2, E, "Income");
+
+  // Expenses: one block per section (Ad Spend always last), starting on row 4.
+  const ordered = [...sections.filter((s) => s.name !== "Ad Spend"), ...sections.filter((s) => s.name === "Ad Spend")];
+  type Block = { style: SecStyle; start: number; header: number | null; totalRow: number; payrollRows: number[] };
+  const blocks: Block[] = [];
+  let r = 3;
+  for (const s of ordered) {
+    const style = SECTION_STYLES[s.name] || { label: s.name, total: `Total ${s.name}`, aColor: "#666666", aWhite: true, color: "#f4cccc" };
+    const start = r;
+    let header: number | null = null;
+    if (style.header) { set(r, B, style.header); header = r; r++; }
     const auto = s.auto ? payroll[s.auto as keyof Payroll] || [] : [];
     const manual = charges.filter((c) => c.section === s.name);
-    if (!auto.length && !manual.length && !totals.bySection[s.name]) continue;
-    push([s.name], true);
-    for (const l of auto) push(["", l.concept, l.amount, `${l.note} (from Payroll)`]);
-    for (const c of manual) push(["", c.concept, c.amount, c.note || ""]);
-    push(["", `Total ${s.name}`, totals.bySection[s.name]], true);
-    push([]);
+    const first = r;
+    const payrollRows: number[] = [];
+    for (const l of auto) { set(r, B, l.concept); set(r, C, l.amount); payrollRows.push(r); r++; }
+    for (const c of manual) { set(r, B, c.concept); set(r, C, c.amount); r++; }
+    if (r === first) r++; // keep one empty row so the section still shows
+    set(r, B, style.total);
+    set(r, C, `=SUM(C${first + 1}:C${r})`);
+    blocks.push({ style, start, header, totalRow: r, payrollRows });
+    r++;
   }
-  push(["", "Total", totals.expenses], true);
-  return { values, boldRows };
+  const grandRow = r;
+  set(grandRow, B, "Total");
+  set(grandRow, C, "=" + blocks.map((b) => `C${b.totalRow + 1}`).join("+"));
+
+  // Income block (top right), same rows as the original tab.
+  set(3, E, `${title} PnL`);
+  set(4, E, "Category");
+  set(4, F, "Total");
+  set(5, E, "Net Earnings (pre expenses)");
+  set(5, F, month.net_earnings ?? "");
+  set(6, E, "Total Expenses");
+  set(6, F, `=C${grandRow + 1}`);
+  set(7, E, "Net earnings (total for month)");
+  set(7, F, `=IF(F6="","",F6-F7)`);
+  let ir = 9;
+  for (const s of month.split) {
+    set(ir, E, `${s.name} Earnings`);
+    set(ir, F, `=IF(F8="","",ROUND(F8*${Number(s.pct)}/100,2))`);
+    ir++;
+  }
+  const incomeEnd = ir - 1;
+
+  const requests = (sheetId: number) => {
+    const rng = (r1: number, r2: number, c1: number, c2: number) => ({ sheetId, startRowIndex: r1, endRowIndex: r2 + 1, startColumnIndex: c1, endColumnIndex: c2 + 1 });
+    const fmt = (range: object, f: Record<string, unknown>, fields: string) => ({ repeatCell: { range, cell: { userEnteredFormat: f }, fields: `userEnteredFormat(${fields})` } });
+    const merge = (range: object) => ({ mergeCells: { range, mergeType: "MERGE_ALL" } });
+    const solid = { style: "SOLID", color: rgb("#000000") };
+    const box = (range: object) => ({ updateBorders: { range, top: solid, bottom: solid, left: solid, right: solid, innerHorizontal: solid, innerVertical: solid } });
+    const out: unknown[] = [];
+    [100, 165, 74, 15, 178, 104].forEach((px, i) =>
+      out.push({ updateDimensionProperties: { range: { sheetId, dimension: "COLUMNS", startIndex: i, endIndex: i + 1 }, properties: { pixelSize: px }, fields: "pixelSize" } }));
+    // Status line (small, gray), title and the Expenses / Income headers.
+    out.push(merge(rng(0, 0, B, F)), fmt(rng(0, 0, B, F), { textFormat: { fontSize: 8, italic: true, foregroundColor: rgb("#888888") } }, "textFormat"));
+    out.push(merge(rng(1, 1, B, F)), fmt(rng(1, 1, B, F), { horizontalAlignment: "CENTER", textFormat: { bold: true, fontSize: 12 } }, "horizontalAlignment,textFormat"));
+    out.push(merge(rng(2, 2, B, C)), merge(rng(2, 2, E, F)), merge(rng(3, 3, E, F)));
+    out.push(fmt(rng(2, 2, B, F), { horizontalAlignment: "CENTER", textFormat: { bold: true } }, "horizontalAlignment,textFormat"));
+    out.push(fmt(rng(3, 3, E, F), { horizontalAlignment: "CENTER", textFormat: { bold: true } }, "horizontalAlignment,textFormat"));
+    out.push(fmt(rng(4, 4, E, F), { textFormat: { bold: true } }, "textFormat"));
+    // Borders like the original.
+    out.push(box(rng(2, grandRow, B, C)), box(rng(2, incomeEnd, E, F)));
+    // Money formats; Net Earnings cell in yellow.
+    const money = { numberFormat: { type: "CURRENCY", pattern: "$#,##0.00" } };
+    out.push(fmt(rng(3, grandRow, C, C), money, "numberFormat"), fmt(rng(5, incomeEnd, F, F), money, "numberFormat"));
+    out.push(fmt(rng(5, 5, F, F), { backgroundColor: rgb("#ffff00") }, "backgroundColor"));
+    // Sections: colored label in column A, header row, payroll cells in light green, colored total row.
+    for (const b of blocks) {
+      if (b.style.label) {
+        out.push(merge(rng(b.start, b.totalRow, A, A)));
+        out.push(fmt(rng(b.start, b.totalRow, A, A), {
+          backgroundColor: rgb(b.style.aColor || b.style.color), verticalAlignment: "MIDDLE", horizontalAlignment: "CENTER", wrapStrategy: "WRAP",
+          textFormat: { bold: true, foregroundColor: rgb(b.style.aWhite ? "#ffffff" : "#000000") },
+        }, "backgroundColor,verticalAlignment,horizontalAlignment,wrapStrategy,textFormat"));
+      }
+      if (b.header !== null) {
+        out.push(merge(rng(b.header, b.header, B, C)));
+        out.push(fmt(rng(b.header, b.header, B, C), { backgroundColor: rgb(b.style.color), textFormat: { bold: true } }, "backgroundColor,textFormat"));
+      }
+      for (const pr of b.payrollRows) out.push(fmt(rng(pr, pr, C, C), { backgroundColor: rgb("#e0f4ea") }, "backgroundColor"));
+      out.push(fmt(rng(b.totalRow, b.totalRow, B, C), { backgroundColor: rgb(b.style.color), textFormat: { bold: true } }, "backgroundColor,textFormat"));
+    }
+    out.push(fmt(rng(grandRow, grandRow, B, C), { textFormat: { bold: true } }, "textFormat"));
+    return out;
+  };
+  return { values: grid, requests };
 }
